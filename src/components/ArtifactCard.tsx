@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import { useHud } from '@/client/useHud';
 
 const MONO = "var(--cth-font-mono, var(--font-mono, 'IBM Plex Mono', ui-monospace, monospace))";
@@ -17,6 +18,68 @@ const KIND_COLOR: Record<string, string> = {
   report: SKY,
   note: LILAC,
 };
+
+// Only http(s)/mailto links are clickable. Model output is untrusted, so a
+// `javascript:`/`data:` URL must never become a live href (XSS guard). Returns
+// undefined for anything unsafe so the source renders as plain text instead.
+function safeHref(url: string): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  // Allow protocol-relative and root/relative paths.
+  if (trimmed.startsWith('//') || trimmed.startsWith('/')) return trimmed;
+  try {
+    const proto = new URL(trimmed).protocol.toLowerCase();
+    return proto === 'http:' || proto === 'https:' || proto === 'mailto:'
+      ? trimmed
+      : undefined;
+  } catch {
+    // No scheme at all (e.g. "sebi.gov.in/x") — treat as https.
+    if (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(trimmed)) return `https://${trimmed}`;
+    return undefined;
+  }
+}
+
+// Bare domain label for a source link, e.g. "https://www.sebi.gov.in/x" -> "sebi.gov.in".
+// Defensive: never throws on malformed URLs; falls back to the raw string.
+function domainLabel(url: string): string {
+  if (!url) return '';
+  try {
+    const host = new URL(url).hostname;
+    return host.replace(/^www\./, '');
+  } catch {
+    return url.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0] || url;
+  }
+}
+
+// Filesystem-safe slug derived from the artifact title.
+function slugify(title: string): string {
+  const base = (title || 'artifact')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+  return base || 'artifact';
+}
+
+// Rebuild a plain-markdown document (body + a Sources section) for the .md download.
+function toMarkdownDoc(
+  title: string,
+  body: string,
+  sources?: { title: string; url: string }[]
+): string {
+  let out = `# ${title}\n\n${body}\n`;
+  if (sources && sources.length > 0) {
+    out += `\n## Sources\n\n`;
+    sources.forEach((s, i) => {
+      const label = s.title || s.url;
+      const href = safeHref(s.url);
+      // Only emit a markdown link for a safe scheme; otherwise plain text so the
+      // exported file can never carry a javascript:/data: link.
+      out += href ? `${i + 1}. [${label}](${href})\n` : `${i + 1}. ${label}\n`;
+    });
+  }
+  return out;
+}
 
 // Render inline **bold** and `code` to plain JSX without any deps.
 function inline(text: string, keyBase: string) {
@@ -156,11 +219,70 @@ function renderMarkdown(body: string): React.ReactNode[] {
   return blocks;
 }
 
+// Shared style for the small pixel action buttons in the header.
+const actionBtnStyle: React.CSSProperties = {
+  fontFamily: MONO,
+  fontSize: 10,
+  fontWeight: 700,
+  textTransform: 'uppercase',
+  letterSpacing: 0.8,
+  padding: '3px 7px',
+  color: INK,
+  background: PAPER,
+  border: `2px solid ${INK}`,
+  borderRadius: 0,
+  cursor: 'pointer',
+  whiteSpace: 'nowrap',
+};
+
 export default function ArtifactCard() {
   const artifact = useHud((s) => s.artifact);
+  const [copied, setCopied] = useState(false);
+
   if (!artifact) return null;
 
   const kindColor = KIND_COLOR[artifact.kind] ?? CREAM_200;
+  const isRestored = artifact.seq === -1;
+
+  const onCopy = async () => {
+    const doc = toMarkdownDoc(artifact.title, artifact.body, artifact.sources);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(doc);
+      } else {
+        // Fallback for browsers without async clipboard access.
+        const ta = document.createElement('textarea');
+        ta.value = doc;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard blocked — leave the label unchanged rather than lie.
+    }
+  };
+
+  const onSave = () => {
+    try {
+      const doc = toMarkdownDoc(artifact.title, artifact.body, artifact.sources);
+      const blob = new Blob([doc], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slugify(artifact.title)}.md`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch {
+      // Download blocked — no-op.
+    }
+  };
 
   return (
     <div
@@ -176,13 +298,24 @@ export default function ArtifactCard() {
         style={{
           display: 'flex',
           alignItems: 'center',
+          flexWrap: 'wrap',
           gap: 8,
           padding: '8px 10px',
           background: CREAM_100,
           borderBottom: `2px solid ${INK}`,
         }}
       >
-        <span style={{ fontSize: 14, fontWeight: 700, flex: 1 }}>{artifact.title}</span>
+        <span style={{ fontSize: 14, fontWeight: 700, flex: 1, minWidth: 120 }}>
+          {artifact.title}
+        </span>
+
+        <button type="button" onClick={onCopy} style={actionBtnStyle} title="Copy as markdown">
+          {copied ? 'copied!' : '[COPY]'}
+        </button>
+        <button type="button" onClick={onSave} style={actionBtnStyle} title="Download as .md file">
+          [SAVE .MD]
+        </button>
+
         <span
           style={{
             fontSize: 10,
@@ -198,6 +331,23 @@ export default function ArtifactCard() {
           {artifact.kind}
         </span>
       </div>
+
+      {isRestored && (
+        <div
+          style={{
+            fontSize: 10,
+            fontWeight: 700,
+            textTransform: 'uppercase',
+            letterSpacing: 1,
+            color: INK_500,
+            padding: '4px 12px',
+            background: CREAM_200,
+            borderBottom: `2px solid ${INK}`,
+          }}
+        >
+          restored from past missions · saved on this device
+        </div>
+      )}
 
       <div style={{ padding: '10px 12px', fontSize: 13 }}>{renderMarkdown(artifact.body)}</div>
 
@@ -216,25 +366,67 @@ export default function ArtifactCard() {
               textTransform: 'uppercase',
               letterSpacing: 1,
               color: INK_500,
-              marginBottom: 5,
+              marginBottom: 7,
             }}
           >
-            Sources
+            Sources · {artifact.sources.length}
           </div>
-          <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.6 }}>
-            {artifact.sources.map((s, i) => (
-              <li key={i}>
-                <a
-                  href={s.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: INK, textDecorationColor: SKY }}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {artifact.sources.map((s, i) => {
+              const domain = domainLabel(s.url);
+              const href = safeHref(s.url);
+              const rowStyle: React.CSSProperties = {
+                display: 'flex',
+                alignItems: 'baseline',
+                gap: 8,
+                fontSize: 12,
+                lineHeight: 1.4,
+                color: INK,
+                textDecoration: 'none',
+                padding: '5px 7px',
+                background: PAPER,
+                border: `2px solid ${INK}`,
+              };
+              // Untrusted URL with no safe scheme — render inert (no live href).
+              const Row: React.ElementType = href ? 'a' : 'div';
+              return (
+                <Row
+                  key={i}
+                  {...(href ? { href, target: '_blank', rel: 'noopener noreferrer' } : {})}
+                  style={rowStyle}
                 >
-                  {s.title || s.url}
-                </a>
-              </li>
-            ))}
-          </ol>
+                  <span
+                    style={{
+                      fontWeight: 700,
+                      fontSize: 10,
+                      flexShrink: 0,
+                      padding: '1px 5px',
+                      background: SKY,
+                      border: `1.5px solid ${INK}`,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {i + 1}
+                  </span>
+                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {s.title || s.url}
+                  </span>
+                  {domain && (
+                    <span
+                      style={{
+                        fontSize: 10,
+                        color: INK_500,
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {domain}
+                    </span>
+                  )}
+                </Row>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

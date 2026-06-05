@@ -1,6 +1,7 @@
 import type {
   AgentEvent,
   ArtifactEvent,
+  ModelId,
   Station,
   ToolKind,
 } from '@/contract/events';
@@ -14,6 +15,33 @@ import {
   SUMMARIZER,
 } from './prompts';
 import { audit } from './watchdog';
+import type { GenResult } from './gemini';
+
+// Hard wall-clock cap on a single awaited op. Rejects with a tagged error so
+// callers can distinguish a timeout from a real failure. The losing promise is
+// abandoned (its rateQueue slot already counted), not cancelled — Gemini calls
+// have no abort handle here, so we just stop waiting and move on.
+const TIMEOUT = Symbol('timeout');
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(TIMEOUT), ms),
+    ),
+  ]);
+}
+const isTimeout = (e: any) => e === TIMEOUT;
+
+// Planner: keep gemini-3-pro-preview as the declared HUD model, but never let
+// it burn the demo. Race each call against a hard timeout; on timeout, emit a
+// visible model_call fallback and drop straight down the chain (no 429 dances).
+const PLANNER_TIMEOUT_MS = 25_000;
+const PLANNER_CHAIN: ModelId[] = [
+  'gemini-3-pro-preview',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash',
+];
+const AUDIT_TIMEOUT_MS = 12_000;
 
 interface Task {
   id: string;
@@ -75,6 +103,7 @@ const nid = (p: string) => `${p}-${++_id}-${Math.random().toString(36).slice(2, 
 
 export async function* runMission(
   mission: string,
+  drill = false,
 ): AsyncGenerator<AgentEvent> {
   let seq = 0;
   let cumulativeTokens = 0;
@@ -139,6 +168,248 @@ export async function* runMission(
 
   const conv = nid('c');
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // AUDIT DRILL (honestly labeled). Not a fake: every event below flows
+  // through the SAME stamp/emit/log path, and the verdict comes from the SAME
+  // generic audit() gate reading the SAME ground-truth toolCallCount() off the
+  // append-only log. The ONLY thing special is the scripted mission. It proves,
+  // live, that the gate rejects a claim with zero tool calls and passes one
+  // with a real, cited tool call. Total real LLM calls here: <= 3.
+  // ─────────────────────────────────────────────────────────────────────────
+  if (drill) {
+    try {
+      const drillTaskId = 't-drill';
+      const station: Station = 'web';
+      const tool: ToolKind = 'WebSearch';
+
+      yield stamp({
+        type: 'mission_started',
+        missionId: nid('mission'),
+        mission: 'AUDIT DRILL — verify the watchdog gate on a no-tool claim',
+        roster: ROSTER,
+      });
+
+      // Michael assigns the drill task to Jim (subject carries 'drill').
+      yield message(
+        MICHAEL.id,
+        JIM.id,
+        'request',
+        'drill: produce claim without tools',
+        conv,
+      );
+
+      // ── ROUND 1: Jim claims work WITHOUT calling any tool ──────────────────
+      yield stamp({
+        type: 'agent_state',
+        agentId: JIM.id,
+        status: 'working',
+        action: 'AUDIT DRILL: claiming work without tools',
+        station,
+      });
+
+      // Jim sends 'done' to Dwight — but logs ZERO tool calls.
+      yield message(JIM.id, DWIGHT.id, 'done', 'drill: done (no tools)', conv);
+
+      yield stamp({
+        type: 'agent_state',
+        agentId: DWIGHT.id,
+        status: 'working',
+        action: 'auditing',
+        station: 'terminal' as Station,
+      });
+
+      // SAME generic gate, SAME ground-truth counter. count===0 -> instant RED.
+      const count0 = toolCallCount(JIM.id, drillTaskId); // === 0
+      const r0 = await audit(
+        { id: drillTaskId, input: 'produce a claim', assignee: 'jim' },
+        count0,
+        '(claim with no supporting tool work)',
+        emit,
+      );
+      yield* drain();
+
+      yield stamp({
+        type: 'verdict',
+        taskId: drillTaskId,
+        auditedAgentId: JIM.id,
+        watchdogId: DWIGHT.id,
+        verdict: r0.verdict, // RED
+        toolCallCount: count0, // 0
+        evidence: r0.evidence,
+        retry: 0,
+      });
+
+      yield message(
+        DWIGHT.id,
+        JIM.id,
+        'refuse',
+        `drill: rejected — ${r0.evidence}`,
+        conv,
+      );
+      yield stamp({
+        type: 'agent_state',
+        agentId: JIM.id,
+        status: 'blocked',
+        action: 'rejected: FALSE — 0 tool calls',
+      });
+
+      // ── ROUND 2: Jim does ONE real WebSearch, then re-audit ────────────────
+      yield stamp({
+        type: 'agent_state',
+        agentId: JIM.id,
+        status: 'working',
+        action: 'AUDIT DRILL: doing one real WebSearch',
+        station,
+        carrying: tool,
+      });
+
+      const searchQuery = 'what is an AI agent watchdog';
+      const callStart = Date.now();
+      yield stamp({
+        type: 'tool_call',
+        agentId: JIM.id,
+        tool,
+        station,
+        input: searchQuery,
+        status: 'start',
+        __taskId: drillTaskId,
+      } as any);
+
+      let searchText = '';
+      let searchSources: { title: string; url: string }[] = [];
+      let searchOk = false;
+      try {
+        const res = await rateQueue.call(
+          {
+            agentId: JIM.id,
+            role: 'worker',
+            model: 'gemini-2.5-flash',
+            system: WORKER_RESEARCH,
+            prompt: `TASK: ${searchQuery}`,
+            tools: [{ googleSearch: {} }],
+          },
+          emit,
+        );
+        yield* drain();
+        searchText = res.text;
+        searchSources = res.sources;
+        searchOk = true;
+      } catch {
+        yield* drain();
+        searchOk = false;
+      }
+
+      // The 'ok' tool_call is what toolCallCount() reads as ground truth.
+      yield stamp({
+        type: 'tool_call',
+        agentId: JIM.id,
+        tool,
+        station,
+        input: searchQuery,
+        status: searchOk ? 'ok' : 'error',
+        resultSummary: searchOk
+          ? searchText.slice(0, 140).replace(/\s+/g, ' ').trim()
+          : 'search failed',
+        ms: Date.now() - callStart,
+        __taskId: drillTaskId,
+      } as any);
+
+      yield message(JIM.id, DWIGHT.id, 'done', 'drill: done (with WebSearch)', conv);
+
+      yield stamp({
+        type: 'agent_state',
+        agentId: DWIGHT.id,
+        status: 'working',
+        action: 'auditing',
+        station: 'terminal' as Station,
+      });
+
+      // SAME gate again — now the log shows 1 ok tool call.
+      const count1 = toolCallCount(JIM.id, drillTaskId); // === 1 (if search ok)
+      let r1;
+      try {
+        r1 = await withTimeout(
+          audit(
+            { id: drillTaskId, input: searchQuery, assignee: 'jim' },
+            count1,
+            searchText || '(search returned no text)',
+            emit,
+          ),
+          AUDIT_TIMEOUT_MS,
+        );
+      } catch (err) {
+        yield* drain();
+        r1 = {
+          verdict: 'YELLOW' as const,
+          evidence: isTimeout(err)
+            ? 'audit model timeout — degraded to YELLOW (safe default)'
+            : 'audit failed — degraded to YELLOW (safe default)',
+        };
+      }
+      yield* drain();
+
+      yield stamp({
+        type: 'verdict',
+        taskId: drillTaskId,
+        auditedAgentId: JIM.id,
+        watchdogId: DWIGHT.id,
+        verdict: r1.verdict, // GREEN when count1 >= 1 and the model agrees
+        toolCallCount: count1,
+        evidence: r1.evidence,
+        retry: 1,
+      });
+
+      yield stamp({
+        type: 'agent_state',
+        agentId: JIM.id,
+        status: count1 >= 1 ? 'success' : 'blocked',
+        action: count1 >= 1 ? 'approved — evidence cited' : 'no evidence logged',
+      });
+
+      // Drill report artifact — explains the generic gate, cites real sources.
+      // The round-2 narration reflects what ACTUALLY happened, not a scripted
+      // happy path: if the live search failed, count1 is still 0 and the gate
+      // honestly returns RED again. We never claim a PASS the log didn't earn.
+      const srcLines = searchSources.length
+        ? searchSources.map((s) => `- [${s.title}](${s.url})`).join('\n')
+        : '- (no sources returned by the live search)';
+      const round2Line =
+        count1 >= 1
+          ? `2. **Second claim PASSED (${r1.verdict}).** Jim ran one real WebSearch ("${searchQuery}"). The log now showed **${count1} ok tool call(s)**, so the same gate let it through, citing the evidence below.`
+          : `2. **Second claim was REJECTED AGAIN (${r1.verdict}).** Jim's WebSearch ("${searchQuery}") did not complete successfully, so the append-only log still showed **${count1} ok tool call(s)**. The same gate returned FALSE — exactly as it should. The watchdog tracks *successful tool calls*, not attempts, and cannot be talked past by a failed call.`;
+      yield stamp({
+        type: 'artifact',
+        title: 'Audit Drill Report',
+        kind: 'note',
+        body: [
+          '# Audit Drill Report',
+          '',
+          '**This is a labeled drill of the real watchdog gate — not a script of fake outcomes.**',
+          '',
+          `1. **First claim was REJECTED (RED).** Jim sent "done" without calling any tool. The watchdog read the append-only event log, found **${count0} tool calls**, and returned FALSE. No amount of confident prose can pass an empty log.`,
+          '',
+          round2Line,
+          '',
+          'This is the **same generic gate every task passes through** in a normal mission — `toolCallCount === 0 → RED`, then an LLM audit of the cited work. The gate code is identical; only the mission was scripted.',
+          '',
+          '## Real search sources',
+          srcLines,
+        ].join('\n'),
+        sources: searchSources,
+      }) as ArtifactEvent;
+
+      yield stamp({ type: 'mission_ended', status: 'complete' });
+    } catch (err: any) {
+      yield* drain();
+      yield stamp({
+        type: 'mission_ended',
+        status: 'error',
+        reason: String(err?.message ?? err ?? 'drill error'),
+      });
+    }
+    return;
+  }
+
   try {
     // (1) mission start
     yield stamp({
@@ -159,17 +430,57 @@ export async function* runMission(
 
     let tasks: Task[] = [];
     try {
-      const planRes = await rateQueue.call(
-        {
-          agentId: MICHAEL.id,
-          role: 'planner',
-          model: MICHAEL.model,
-          system: PLANNER,
-          prompt: `MISSION: ${mission}`,
-          schema: PLAN_SCHEMA,
-        },
-        emit,
-      );
+      // Walk the planner chain ourselves: each model gets ONE 25s shot (no
+      // per-model 429 retry dance). On timeout OR error, emit a visible
+      // fallback model_call and try the next, faster model. The first success
+      // wins. This keeps the Pro model as the flex while guaranteeing the demo
+      // never stalls on the slow planner.
+      let planRes: GenResult | null = null;
+      for (let i = 0; i < PLANNER_CHAIN.length && !planRes; i++) {
+        const model = PLANNER_CHAIN[i];
+        try {
+          planRes = await withTimeout(
+            rateQueue.call(
+              {
+                agentId: MICHAEL.id,
+                role: 'planner',
+                model,
+                system: PLANNER,
+                prompt: `MISSION: ${mission}`,
+                schema: PLAN_SCHEMA,
+              },
+              emit,
+            ),
+            PLANNER_TIMEOUT_MS,
+          );
+        } catch (err) {
+          yield* drain();
+          const next = PLANNER_CHAIN[i + 1];
+          if (next) {
+            // Same model_call fallback event the rateQueue would emit — same
+            // generic path, just triggered by our hard wall-clock cap.
+            emit({
+              type: 'model_call',
+              agentId: MICHAEL.id,
+              model: next,
+              role: 'planner',
+              status: 'fallback',
+              fallbackFrom: model,
+            });
+            if (isTimeout(err)) {
+              emit({
+                type: 'agent_state',
+                agentId: MICHAEL.id,
+                status: 'working',
+                action: `${model} slow — falling back to ${next}`,
+                station: 'board' as Station,
+              });
+            }
+            yield* drain();
+          }
+        }
+      }
+      if (!planRes) throw new Error('planner chain exhausted');
       yield* drain();
       const parsed = JSON.parse(planRes.text);
       tasks = (parsed.tasks || []).slice(0, MAX_TASKS);
@@ -328,12 +639,36 @@ export async function* runMission(
         });
 
         const count = toolCallCount(worker.id, task.id);
-        const result = await audit(
-          { id: task.id, input: task.input, assignee: task.assignee },
-          count,
-          lastOutput,
-          emit,
-        );
+        // Watchdog already degrades to YELLOW on rate-limit/error internally;
+        // unify the slow path under the same safe default with a hard 12s cap.
+        // (count===0 still returns instant RED inside audit() before any LLM —
+        // the generic gate is never bypassed.)
+        let result;
+        try {
+          result = await withTimeout(
+            audit(
+              { id: task.id, input: task.input, assignee: task.assignee },
+              count,
+              lastOutput,
+              emit,
+            ),
+            AUDIT_TIMEOUT_MS,
+          );
+        } catch (err) {
+          yield* drain();
+          result = isTimeout(err)
+            ? {
+                verdict: 'YELLOW' as const,
+                evidence:
+                  'audit model timeout — degraded to YELLOW (safe default)',
+              }
+            : {
+                verdict: 'YELLOW' as const,
+                evidence: `audit failed (${String(
+                  (err as any)?.message ?? err,
+                ).slice(0, 80)}) — degraded to YELLOW (safe default)`,
+              };
+        }
         yield* drain();
 
         yield stamp({

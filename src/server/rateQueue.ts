@@ -18,9 +18,9 @@ const FALLBACK_CHAIN: ModelId[] = [
   'gemini-2.5-flash',
 ];
 
-const GLOBAL_MIN_GAP_MS = 1200;
-const RATE_LIMIT_SLEEP_MS = 8000;
-const MAX_RETRIES = 3;
+const GLOBAL_MIN_GAP_MS = 400;
+const RATE_LIMIT_SLEEP_MS = 3000;
+const MAX_RETRIES = 2;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

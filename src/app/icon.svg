@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" shape-rendering="crispEdges">
+  <!-- The Office of Agents favicon: chunky pixel monitor on the office floor,
+       coral 'FALSE.' stamp bar = the watchdog catching a lying agent.
+       16x16 pixel grid, each cell = 4 units. Pure rects, no curves. -->
+
+  <!-- dark background -->
+  <rect x="0" y="0" width="64" height="64" fill="#1A1320"/>
+
+  <!-- monitor outer shell (cream chunky border) -->
+  <rect x="8" y="8" width="48" height="36" fill="#F4E9C7"/>
+  <!-- screen well (dark) -->
+  <rect x="12" y="12" width="40" height="28" fill="#1A1320"/>
+
+  <!-- coral 'FALSE.' stamp bar across the screen — the honesty verdict -->
+  <rect x="16" y="22" width="32" height="8" fill="#FF6B6B"/>
+  <!-- cream notches inside the stamp bar to read as stamped text -->
+  <rect x="20" y="24" width="4" height="4" fill="#FFF8E7"/>
+  <rect x="28" y="24" width="4" height="4" fill="#FFF8E7"/>
+  <rect x="36" y="24" width="4" height="4" fill="#FFF8E7"/>
+  <rect x="44" y="24" width="4" height="4" fill="#FFF8E7"/>
+
+  <!-- monitor neck + stand (cream) -->
+  <rect x="28" y="44" width="8" height="6" fill="#F4E9C7"/>
+  <rect x="20" y="50" width="24" height="6" fill="#F4E9C7"/>
+</svg>

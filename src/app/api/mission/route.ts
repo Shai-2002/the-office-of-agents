@@ -6,13 +6,17 @@ export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
   let mission = '';
+  let drill = false;
   try {
     const body = await request.json();
     mission = typeof body?.mission === 'string' ? body.mission.trim() : '';
+    drill = body?.drill === true;
   } catch {
     mission = '';
   }
-  if (!mission) {
+  // Drill mode runs a scripted (but fully real) short mission to demo the
+  // watchdog gate; it does not need a user mission string.
+  if (!drill && !mission) {
     return new Response(JSON.stringify({ error: 'mission is required' }), {
       status: 400,
       headers: { 'Content-Type': 'application/json' },
@@ -21,7 +25,7 @@ export async function POST(request: Request) {
   // Mission is untrusted user data: bound its size before it ever reaches
   // a prompt. It is only ever interpolated as data into user prompts, never
   // into a system instruction.
-  if (mission.length >= 2000) {
+  if (!drill && mission.length >= 2000) {
     return new Response(
       JSON.stringify({ error: 'mission must be under 2000 characters' }),
       { status: 400, headers: { 'Content-Type': 'application/json' } },
@@ -59,7 +63,7 @@ export async function POST(request: Request) {
       signal?.addEventListener('abort', onAbort);
 
       try {
-        for await (const e of runMission(mission)) {
+        for await (const e of runMission(mission, drill)) {
           if (closed || signal?.aborted) break;
           // Wire payload must be contract-exact: strip the internal-only
           // __taskId bookkeeping field that the orchestrator attaches to

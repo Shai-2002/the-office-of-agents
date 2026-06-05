@@ -1,7 +1,9 @@
 'use client';
 
-import { useHud, ROLE_MODELS } from '@/client/useHud';
+import { useEffect, useState } from 'react';
+import { useHud, ROLE_MODELS, type MissionStatus } from '@/client/useHud';
 import type { AgentEvent } from '@/contract/events';
+import type { MissionHistoryEntry } from '@/client/missionHistory';
 
 const MONO = "var(--cth-font-mono, var(--font-mono, 'IBM Plex Mono', ui-monospace, monospace))";
 const INK = 'var(--cth-ink-900, var(--ink-900, #2a2a2a))';
@@ -24,6 +26,87 @@ const STATUS_COLOR: Record<string, string> = {
   rate_limited: LEMON,
   fallback: CORAL,
 };
+
+// Human-facing presentation for each mission lifecycle state.
+const MISSION_STATUS_META: Record<
+  MissionStatus,
+  { label: string; color: string; blurb: string }
+> = {
+  idle: {
+    label: 'IDLE',
+    color: CREAM_200,
+    blurb: 'No mission yet — give the office something to do.',
+  },
+  running: {
+    label: 'RUNNING',
+    color: SKY,
+    blurb: 'The office is working. Watch the floor and the stream below.',
+  },
+  complete: {
+    label: 'COMPLETE',
+    color: MINT,
+    blurb: 'The mission finished and produced a deliverable.',
+  },
+  partial: {
+    label: 'PARTIAL',
+    color: LEMON,
+    blurb: 'Some of the work landed, but it stopped short of the full goal.',
+  },
+  needs_human: {
+    label: 'NEEDS HUMAN',
+    color: LEMON,
+    blurb: 'The office hit something it cannot decide alone — your call is needed.',
+  },
+  error: {
+    label: 'ERROR',
+    color: CORAL,
+    blurb: 'The run failed before it could finish.',
+  },
+};
+
+// Compact status badge used in the PAST MISSIONS list.
+function statusBadgeColor(status: MissionHistoryEntry['endedStatus']): string {
+  switch (status) {
+    case 'complete':
+      return MINT;
+    case 'partial':
+      return LEMON;
+    case 'needs_human':
+      return LEMON;
+    case 'error':
+      return CORAL;
+    default:
+      return CREAM_200;
+  }
+}
+
+function shortStatus(status: MissionHistoryEntry['endedStatus']): string {
+  switch (status) {
+    case 'complete':
+      return 'OK';
+    case 'partial':
+      return 'PART';
+    case 'needs_human':
+      return 'HUMAN';
+    case 'error':
+      return 'ERR';
+    default:
+      return '—';
+  }
+}
+
+function relativeTime(ms: number): string {
+  const diff = Date.now() - ms;
+  if (!isFinite(diff) || diff < 0) return '';
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
+}
 
 function Panel({
   title,
@@ -140,12 +223,69 @@ export default function Hud() {
   const hops = useHud((s) => s.hops);
   const verdicts = useHud((s) => s.verdicts);
   const events = useHud((s) => s.events);
+  const missionStatus = useHud((s) => s.missionStatus);
+  const endReason = useHud((s) => s.endReason);
+  const history = useHud((s) => s.history);
+  const hydrateHistory = useHud((s) => s.hydrateHistory);
+  const restoreArtifact = useHud((s) => s.restoreArtifact);
+  const clearMissionHistory = useHud((s) => s.clearMissionHistory);
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  // Pull persisted history into the store on the client only (SSR-safe).
+  useEffect(() => {
+    hydrateHistory();
+  }, [hydrateHistory]);
 
   const feed = events.slice(-30).reverse();
   const recentVerdicts = verdicts.slice(-6).reverse();
 
+  const statusMeta = MISSION_STATUS_META[missionStatus] ?? MISSION_STATUS_META.idle;
+  const ended =
+    missionStatus === 'complete' ||
+    missionStatus === 'partial' ||
+    missionStatus === 'needs_human' ||
+    missionStatus === 'error';
+
   return (
     <div style={{ fontFamily: MONO, color: INK }}>
+      {/* Mission status — human-readable lifecycle header */}
+      <Panel title="Mission Status" accent={statusMeta.color}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+          <span
+            style={{
+              fontSize: 12,
+              fontWeight: 700,
+              letterSpacing: 1,
+              textTransform: 'uppercase',
+              padding: '3px 9px',
+              background: statusMeta.color,
+              border: `2px solid ${INK}`,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {statusMeta.label}
+          </span>
+          {missionStatus === 'running' && (
+            <span style={{ fontSize: 11, color: INK_500 }}>live</span>
+          )}
+        </div>
+        <div style={{ fontSize: 12, lineHeight: 1.5, color: INK }}>{statusMeta.blurb}</div>
+        {ended && endReason && (
+          <div
+            style={{
+              marginTop: 6,
+              fontSize: 11,
+              color: INK_500,
+              borderTop: `1px solid ${CREAM_200}`,
+              paddingTop: 6,
+            }}
+          >
+            reason: {endReason}
+          </div>
+        )}
+      </Panel>
+
       {/* Token burn + hops */}
       <Panel title="Token Burn" accent={LEMON}>
         <div style={{ display: 'flex', alignItems: 'baseline', gap: 14 }}>
@@ -300,6 +440,130 @@ export default function Hud() {
             })
           )}
         </div>
+      </Panel>
+
+      {/* Past missions — per-browser history, collapsed by default */}
+      <Panel title={`Past Missions${history.length ? ` · ${history.length}` : ''}`}>
+        <button
+          type="button"
+          onClick={() => setHistoryOpen((v) => !v)}
+          disabled={history.length === 0}
+          style={{
+            fontFamily: MONO,
+            fontSize: 11,
+            fontWeight: 700,
+            letterSpacing: 0.8,
+            textTransform: 'uppercase',
+            width: '100%',
+            textAlign: 'left',
+            padding: '6px 8px',
+            color: INK,
+            background: history.length === 0 ? CREAM : CREAM_100,
+            border: `2px solid ${INK}`,
+            borderRadius: 0,
+            cursor: history.length === 0 ? 'default' : 'pointer',
+            opacity: history.length === 0 ? 0.6 : 1,
+          }}
+        >
+          {history.length === 0
+            ? 'No past missions on this device yet'
+            : `${historyOpen ? '▾' : '▸'} ${history.length} saved on this device`}
+        </button>
+
+        {historyOpen && history.length > 0 && (
+          <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {history.map((entry, i) => {
+              const badge = statusBadgeColor(entry.endedStatus);
+              const label =
+                entry.artifactTitle?.trim() ||
+                entry.mission?.trim() ||
+                '(untitled mission)';
+              const when = relativeTime(entry.timestampMs);
+              const hasArtifact = !!(entry.artifactBody || entry.artifactTitle);
+              return (
+                <button
+                  type="button"
+                  key={`${entry.timestampMs}-${i}`}
+                  onClick={() => restoreArtifact(entry)}
+                  title={hasArtifact ? 'Re-open this artifact' : 'No artifact captured for this run'}
+                  style={{
+                    fontFamily: MONO,
+                    textAlign: 'left',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    padding: '6px 8px',
+                    color: INK,
+                    background: PAPER,
+                    border: `2px solid ${INK}`,
+                    borderRadius: 0,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 9,
+                      fontWeight: 700,
+                      letterSpacing: 0.5,
+                      padding: '2px 5px',
+                      background: badge,
+                      border: `1.5px solid ${INK}`,
+                      flexShrink: 0,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {shortStatus(entry.endedStatus)}
+                  </span>
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <span
+                      style={{
+                        display: 'block',
+                        fontSize: 12,
+                        fontWeight: 700,
+                        lineHeight: 1.3,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {label}
+                    </span>
+                    <span style={{ display: 'block', fontSize: 10, color: INK_500, marginTop: 2 }}>
+                      {entry.tokensTotal.toLocaleString()} tok
+                      {when ? ` · ${when}` : ''}
+                      {!hasArtifact ? ' · no artifact' : ''}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => {
+                clearMissionHistory();
+                setHistoryOpen(false);
+              }}
+              style={{
+                fontFamily: MONO,
+                fontSize: 10,
+                fontWeight: 700,
+                letterSpacing: 0.8,
+                textTransform: 'uppercase',
+                alignSelf: 'flex-start',
+                marginTop: 2,
+                padding: '3px 8px',
+                color: INK,
+                background: CREAM_100,
+                border: `2px solid ${INK}`,
+                borderRadius: 0,
+                cursor: 'pointer',
+              }}
+            >
+              [CLEAR HISTORY]
+            </button>
+          </div>
+        )}
       </Panel>
     </div>
   );

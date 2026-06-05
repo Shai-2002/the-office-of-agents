@@ -5,6 +5,7 @@ import { Component, type ReactNode } from 'react';
 import MissionBar from '@/components/MissionBar';
 import Hud from '@/components/Hud';
 import ArtifactCard from '@/components/ArtifactCard';
+import IntroOverlay, { IntroReopenButton } from '@/components/IntroOverlay';
 
 const INK = 'var(--cth-ink-900, var(--ink-900, #2a2a2a))';
 const INK_500 = 'var(--cth-ink-500, var(--ink-500, #6b6657))';
@@ -140,6 +141,11 @@ export default function Page() {
         Powered by Google Gemini · gemini-3-pro-preview / 2.5-flash / 2.0-flash / flash-lite ·
         nothing on this floor is scripted
       </footer>
+
+      {/* First-visit intro + always-available '?' reopen (both fixed-position,
+          so they don't affect the floor/HUD flex layout above). */}
+      <IntroOverlay />
+      <IntroReopenButton />
     </div>
   );
 }

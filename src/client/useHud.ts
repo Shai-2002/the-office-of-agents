@@ -6,6 +6,12 @@ import type {
   Role,
   ModelId,
 } from '@/contract/events';
+import {
+  loadHistory,
+  saveEntry,
+  clearHistory,
+  type MissionHistoryEntry,
+} from '@/client/missionHistory';
 
 type ModelCallStatus = 'queued' | 'running' | 'done' | 'rate_limited' | 'fallback';
 
@@ -31,7 +37,21 @@ interface HudState {
   verdicts: VerdictEvent[];
   artifact?: ArtifactEvent;
   missionStatus: MissionStatus;
+  // Current run's mission prompt + end reason — kept so we can persist a complete
+  // history entry the instant mission_ended arrives.
+  mission: string;
+  endReason?: string;
+  // Per-browser ring buffer of finished missions (newest first). Hydrated from
+  // localStorage on the client only — see hydrateHistory().
+  history: MissionHistoryEntry[];
   ingest: (e: AgentEvent) => void;
+  // Client-only: pull persisted history into the store (call inside an effect).
+  hydrateHistory: () => void;
+  // Re-show a past artifact for viewing. Honest: it only surfaces an artifact this
+  // browser genuinely produced earlier; it does NOT touch the event stream.
+  restoreArtifact: (entry: MissionHistoryEntry) => void;
+  // Wipe persisted + in-memory history.
+  clearMissionHistory: () => void;
 }
 
 const EVENT_CAP = 200;
@@ -48,6 +68,9 @@ export const useHud = create<HudState>((set) => ({
   verdicts: [],
   artifact: undefined,
   missionStatus: 'idle',
+  mission: '',
+  endReason: undefined,
+  history: [],
 
   ingest: (e: AgentEvent) =>
     set((state) => {
@@ -68,11 +91,35 @@ export const useHud = create<HudState>((set) => ({
           next.artifact = undefined;
           next.missionStatus = 'running';
           next.events = [e];
+          next.mission = e.mission ?? '';
+          next.endReason = undefined;
           break;
         }
 
         case 'mission_ended': {
           next.missionStatus = e.status;
+          next.endReason = e.reason;
+
+          // Persist a complete history entry from the real run that just ended.
+          // tokensTotal/artifact come from the accumulated state of this run.
+          const art = state.artifact;
+          const entry: MissionHistoryEntry = {
+            mission: state.mission,
+            endedStatus: e.status,
+            endedReason: e.reason,
+            artifactTitle: art?.title,
+            artifactKind: art?.kind,
+            artifactBody: art?.body,
+            sources: art?.sources,
+            tokensTotal: state.tokensTotal,
+            timestampMs: Date.now(),
+          };
+          try {
+            next.history = saveEntry(entry);
+          } catch {
+            // Persistence is best-effort; keep the prior in-memory list.
+            next.history = state.history;
+          }
           break;
         }
 
@@ -123,6 +170,33 @@ export const useHud = create<HudState>((set) => ({
 
       return next;
     }),
+
+  hydrateHistory: () => {
+    // localStorage is touched here only — safe to call from a client effect.
+    const loaded = loadHistory();
+    if (loaded.length) set({ history: loaded });
+  },
+
+  restoreArtifact: (entry: MissionHistoryEntry) => {
+    if (!entry) return;
+    // Rebuild a viewable ArtifactEvent shape from the stored fields. seq/t are
+    // synthetic and never enter the event stream — this is a local view-only
+    // restore of an artifact this browser already produced.
+    const restored: ArtifactEvent = {
+      type: 'artifact',
+      seq: -1,
+      t: entry.timestampMs,
+      title: entry.artifactTitle ?? entry.mission ?? 'Saved artifact',
+      kind: entry.artifactKind ?? 'note',
+      body: entry.artifactBody ?? '_No artifact body was captured for this mission._',
+      sources: entry.sources,
+    };
+    set({ artifact: restored });
+  },
+
+  clearMissionHistory: () => {
+    set({ history: clearHistory() });
+  },
 }));
 
 // Canonical role -> model mapping for the routing table.

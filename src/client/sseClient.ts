@@ -3,7 +3,11 @@ import { project } from '@/client/projector';
 
 let currentController: AbortController | null = null;
 
-export async function startMission(mission: string, onDone?: () => void): Promise<void> {
+export async function startMission(
+  mission: string,
+  onDone?: () => void,
+  opts?: { drill?: boolean }
+): Promise<void> {
   // A second mission cancels the first.
   if (currentController) currentController.abort();
   const controller = new AbortController();
@@ -21,7 +25,7 @@ export async function startMission(mission: string, onDone?: () => void): Promis
     const res = await fetch('/api/mission', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mission }),
+      body: JSON.stringify({ mission, drill: opts?.drill ?? false }),
       signal: controller.signal
     });
 
